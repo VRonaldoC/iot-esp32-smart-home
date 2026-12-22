@@ -1,0 +1,275 @@
+/**
+ * @file CasaIoT_ESP32.ino
+ * @brief Sistema de monitoreo domótico IoT con arquitectura Dual-Core (FreeRTOS) en ESP32.
+ * @details
+ *  - Núcleo 1 (Loop principal): Adquisición de sensores (DHT22, PIR HC-SR501, Lluvia LM393,
+ *    Superficie Líquida ADC), control de alarmas sonoras mediante buzzer pasivo (KY-006)
+ *    y servidor HTTP REST local para la aplicación móvil (APK).
+ *  - Núcleo 0 (Tarea asíncrona): Telemetría en la nube hacia Google Sheets vía HTTPS GET
+ *    con seguimiento de redirecciones (302) sin bloquear las peticiones locales.
+ * @version 1.0.0
+ * @date 2026-12-22
+ */
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <DHT.h>
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
+
+// ============================================================================
+// 1. CONFIGURACIÓN DE RED WI-FI Y ENDPOINT DE TELEMETRÍA EN LA NUBE
+// ============================================================================
+const char* ssid     = "WISK192";   ///< SSID de la red Wi-Fi local (banda 2.4 GHz)
+const char* password = "12345678";  ///< Contraseña de acceso a la red Wi-Fi
+
+/// URL de despliegue de la Web App en Google Apps Script (hoja "CasaIoT")
+const char* googleScriptUrl = "https://script.google.com/macros/s/AKfycbwZRewvRr6BoQgcW8IDXGjkNCOzI4jXcowwgacODvTbtKscvq_OVz3S3eCIypbWywvjow/exec";
+
+// ============================================================================
+// 2. ASIGNACIÓN DE PINES DE HARDWARE (GPIO)
+// ============================================================================
+#define PIN_DHT     4       ///< GPIO 4: Bus de datos digital del sensor DHT22 (Temp/Hum)
+#define DHTTYPE     DHT22   ///< Modelo del sensor ambiental utilizado
+#define PIN_PIR     27      ///< GPIO 27: Entrada digital del sensor PIR HC-SR501
+#define PIN_LLUVIA  26      ///< GPIO 26: Salida digital (DO) del comparador LM393 (Lluvia)
+#define PIN_AGUA    34      ///< GPIO 34: Entrada analógica (ADC1_CH6) nivel de superficie líquida
+#define PIN_BUZZER  32      ///< GPIO 32: Salida PWM para buzzer pasivo KY-006
+
+// ============================================================================
+// 3. INSTANCIAS DE PERIFÉRICOS Y VARIABLES COMPARTIDAS ENTRE NÚCLEOS
+// ============================================================================
+DHT dht(PIN_DHT, DHTTYPE);  ///< Objeto controlador del sensor DHT22
+WebServer server(80);       ///< Servidor web HTTP local en el puerto estándar 80
+
+volatile float temperatura = 0.0;   ///< Temperatura ambiental actual en grados Celsius (°C)
+volatile float humedad     = 0.0;   ///< Humedad relativa ambiental actual (%)
+volatile bool errorDht     = false; ///< Bandera de fallo de lectura en el bus del DHT22
+volatile bool movimiento   = false; ///< Estado actual del PIR (true = presencia activa)
+volatile bool lloviendo    = false; ///< Estado del sensor de lluvia (true = gotas detectadas)
+volatile int nivelAguaAdc  = 0;     ///< Lectura cruda del ADC de 12 bits (rango 0 - 4095)
+volatile int nivelAguaPct  = 0;     ///< Nivel de agua escalado porcentualmente (0% - 100%)
+volatile int contadorPir   = 0;     ///< Acumulador de eventos de intrusión (flancos de subida)
+volatile bool alarmaActiva = true;  ///< Habilitación general de alertas sonoras en el buzzer
+
+String motivoPendiente = "NORMAL";  ///< Etiqueta descriptiva del evento enviado a Google Sheets
+volatile bool enviarAhora = false;  ///< Bandera de disparo inmediato para alertas críticas
+
+int estadoPirAnterior = LOW;        ///< Estado previo del pin PIR para detección de flanco
+unsigned long ultimaLectura = 0;    ///< Marca de tiempo (ms) del último muestreo de sensores
+
+// ============================================================================
+// 4. TAREA DE TELEMETRÍA EN LA NUBE (EJECUTADA EN EL NÚCLEO 0)
+// ============================================================================
+/**
+ * @brief Tarea periódica de FreeRTOS encargada de enviar los registros a Google Sheets.
+ * @details Se ejecuta de forma asíncrona en el Core 0 para evitar que la latencia
+ *          de la negociación TLS/HTTPS con Google congele el servidor web local.
+ * @param parameter Puntero de parámetros de FreeRTOS (no utilizado, NULL).
+ */
+void tareaGoogleSheets(void * parameter) {
+  unsigned long ultimoEnvio = 0;
+
+  for (;;) {
+    // Envía datos si existe una alerta urgente o cada 15 segundos en estado normal
+    if (WiFi.status() == WL_CONNECTED && (enviarAhora || millis() - ultimoEnvio >= 15000)) {
+      enviarAhora = false;
+      ultimoEnvio = millis();
+
+      // Codificación básica de espacios para parámetro URL
+      String mot = motivoPendiente;
+      mot.replace(" ", "%20");
+
+      // Construcción de la cadena de consulta (Query String) para el método doGet(e)
+      String url = String(googleScriptUrl) + "?dispositivo=ESP32-CasaIoT"
+                 + "&temp=" + String(temperatura, 1)
+                 + "&hum=" + String(humedad, 1)
+                 + "&pir=" + String(movimiento ? "DETECTADO" : "Quieto")
+                 + "&lluvia=" + String(lloviendo ? "LLUVIA" : "Seco")
+                 + "&aguaAdc=" + String(nivelAguaAdc)
+                 + "&aguaPct=" + String(nivelAguaPct)
+                 + "&estado=" + mot
+                 + "&rssi=" + String(WiFi.RSSI());
+
+      WiFiClientSecure client;
+      client.setInsecure(); // Omite validación de certificado raíz para agilizar handshake TLS
+
+      HTTPClient http;
+      http.setTimeout(4000); // Tiempo máximo de espera de respuesta (4 segundos)
+      http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); // Sigue redirección 302 de Apps Script
+
+      if (http.begin(client, url)) {
+        int code = http.GET();
+        Serial.printf("[Sheets Core0] HTTP %d -> %s\n", code, mot.c_str());
+        http.end();
+      }
+    }
+    // Cede tiempo de CPU al planificador FreeRTOS (200 ms)
+    vTaskDelay(200 / portTICK_PERIOD_MS);
+  }
+}
+
+// ============================================================================
+// 5. ENDPOINTS DE LA API REST LOCAL (SERVIDOR WEB PARA APK / PWA)
+// ============================================================================
+/**
+ * @brief Añade cabeceras CORS para permitir peticiones desde clientes web y móviles.
+ */
+void enviarHeadersCORS() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "*");
+}
+
+/**
+ * @brief Endpoint GET /api/sensores
+ * @details Serializa las lecturas actuales de los 4 sensores y el estado del sistema
+ *          en formato JSON ligero para su consumo cada 2 segundos por la aplicación.
+ */
+void handleSensores() {
+  enviarHeadersCORS();
+  String json = "{";
+  json += "\"temperatura\":" + String(temperatura, 1) + ",";
+  json += "\"humedad\":" + String(humedad, 1) + ",";
+  json += "\"errorDht\":" + String(errorDht ? "true" : "false") + ",";
+  json += "\"pir\":" + String(movimiento ? "true" : "false") + ",";
+  json += "\"contadorPir\":" + String(contadorPir) + ",";
+  json += "\"lluvia\":" + String(lloviendo ? "true" : "false") + ",";
+  json += "\"aguaAdc\":" + String(nivelAguaAdc) + ",";
+  json += "\"aguaPorcentaje\":" + String(nivelAguaPct) + ",";
+  json += "\"alarmaActiva\":" + String(alarmaActiva ? "true" : "false");
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+/**
+ * @brief Endpoint GET /api/buzzer?modo=[on|off|test]
+ * @details Permite armar, silenciar o ejecutar una prueba acústica del buzzer
+ *          pasivo de forma remota desde la interfaz móvil.
+ */
+void handleBuzzer() {
+  enviarHeadersCORS();
+  if (server.hasArg("modo")) {
+    String modo = server.arg("modo");
+    if (modo == "on") {
+      alarmaActiva = true;
+      tone(PIN_BUZZER, 2200, 120);
+    } else if (modo == "off") {
+      alarmaActiva = false;
+      noTone(PIN_BUZZER);
+    } else if (modo == "test") {
+      tone(PIN_BUZZER, 2000, 150);
+      delay(180);
+      tone(PIN_BUZZER, 2400, 200);
+    }
+  }
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+// ============================================================================
+// 6. INICIALIZACIÓN DEL SISTEMA (SETUP)
+// ============================================================================
+/**
+ * @brief Configura periféricos, red Wi-Fi, rutas HTTP y lanza la tarea en Core 0.
+ */
+void setup() {
+  // Desactiva el detector de caída de tensión (brownout) ante picos de corriente Wi-Fi
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+
+  Serial.begin(115200);
+  dht.begin();
+
+  pinMode(PIN_PIR, INPUT);
+  pinMode(PIN_LLUVIA, INPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  // Conexión en modo estación (STA) sin ahorro de energía para mínima latencia HTTP
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(ssid, password);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("\nWI-FI CONECTADO! IP: " + WiFi.localIP().toString());
+
+  // Señal acústica de arranque exitoso
+  tone(PIN_BUZZER, 2000, 150);
+  delay(200);
+  tone(PIN_BUZZER, 2400, 150);
+
+  // Registro de rutas REST y arranque del servidor local
+  server.on("/api/sensores", HTTP_GET, handleSensores);
+  server.on("/api/buzzer", HTTP_GET, handleBuzzer);
+  server.begin();
+
+  // Creación de tarea asíncrona fijada al Núcleo 0 (stack de 8 KB)
+  xTaskCreatePinnedToCore(tareaGoogleSheets, "SheetsTask", 8192, NULL, 1, NULL, 0);
+}
+
+// ============================================================================
+// 7. BUCLE PRINCIPAL DE ADQUISICIÓN Y CONTROL (EJECUTADO EN EL NÚCLEO 1)
+// ============================================================================
+/**
+ * @brief Atiende clientes HTTP locales y muestrea los sensores cada 1000 ms.
+ */
+void loop() {
+  server.handleClient();
+
+  if (millis() - ultimaLectura >= 1000) {
+    ultimaLectura = millis();
+
+    // 1. Adquisición de temperatura y humedad ambiental (DHT22)
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t) && !isnan(h)) {
+      temperatura = t;
+      humedad = h;
+      errorDht = false;
+    } else {
+      errorDht = true;
+    }
+
+    // 2. Lectura en vivo del sensor PIR HC-SR501 y conteo por flanco de subida
+    int lecPir = digitalRead(PIN_PIR);
+    movimiento = (lecPir == HIGH);
+    bool nuevoMovimiento = (lecPir == HIGH && estadoPirAnterior == LOW);
+    if (nuevoMovimiento) {
+      contadorPir++;
+    }
+    estadoPirAnterior = lecPir;
+
+    // 3. Lectura de precipitación (LM393 activo en LOW) y nivel de agua (ADC)
+    lloviendo = (digitalRead(PIN_LLUVIA) == LOW);
+    nivelAguaAdc = analogRead(PIN_AGUA);
+    nivelAguaPct = constrain(map(nivelAguaAdc, 0, 3200, 0, 100), 0, 100);
+
+    // 4. Evaluación de prioridades de alarma (Agua > Lluvia > Movimiento PIR > Normal)
+    if (nivelAguaAdc > 1000) {
+      motivoPendiente = "ALERTA AGUA";
+      enviarAhora = true; // Dispara registro inmediato en Google Sheets
+      if (alarmaActiva) tone(PIN_BUZZER, 1800, 400);
+    } else if (lloviendo) {
+      motivoPendiente = "ALERTA LLUVIA";
+      enviarAhora = true; // Dispara registro inmediato en Google Sheets
+      if (alarmaActiva) {
+        tone(PIN_BUZZER, 2400, 150);
+        delay(180);
+        tone(PIN_BUZZER, 2400, 150);
+      }
+    } else if (movimiento) {
+      motivoPendiente = "MOVIMIENTO PIR";
+      // Emite un único aviso sonoro en el flanco de entrada sin saturar Google Sheets
+      if (nuevoMovimiento && alarmaActiva) {
+        tone(PIN_BUZZER, 2200, 120);
+      }
+    } else {
+      motivoPendiente = "NORMAL";
+      noTone(PIN_BUZZER);
+    }
+  }
+}
